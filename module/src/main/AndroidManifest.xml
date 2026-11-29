@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.colorsetp"
+    android:versionCode="30034"
+    android:versionName="1.0-April(27)">
+
+    <uses-sdk android:minSdkVersion="37" android:targetSdkVersion="37" />
+    <permission android:name="com.colorsetp.permission.CONFIGURE_STARTUP" android:protectionLevel="signature" />
+    <uses-permission android:name="com.colorsetp.permission.CONFIGURE_STARTUP" />
+
+    <application
+        android:hasCode="true"
+        android:extractNativeLibs="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:label="ColorSetp">
+        <activity android:name="dev.colorsetp.mistep.ColorSetpSettingsActivity" android:exported="true" android:theme="@android:style/Theme.DeviceDefault.Light">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity>
+        <provider android:name="dev.colorsetp.mistep.ColorSetpPreferencesProvider" android:authorities="com.colorsetp.preferences" android:exported="true" android:readPermission="android.permission.WRITE_SECURE_SETTINGS" android:writePermission="android.permission.WRITE_SECURE_SETTINGS"/>
+        <!-- LSPosed module: SystemUI host + system_server magnification. -->
+        <meta-data android:name="xposedmodule" android:value="true" />
+        <meta-data android:name="xposeddescription"
+            android:value="基于One Setp开发支持ColorOS 17系统使用。" />
+        <meta-data android:name="xposedminversion" android:value="82" />
+        <meta-data android:name="xposedscope"
+            android:value="android;com.android.systemui;com.android.settings;com.tencent.qqmusiclite;com.coloros.calculator" />
+    </application>
+</manifest>
+
+
