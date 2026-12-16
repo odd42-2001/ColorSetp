@@ -186,6 +186,8 @@ public class HostEntry implements IXposedHookLoadPackage {
     private static volatile ValueAnimator sZoomAnimator;
     private static volatile String sZoomAnimKey;
     private static volatile boolean sZoomFrameApply;
+    /** Distinguish our intentional writes from external DisplayContent resets. */
+    private static final ThreadLocal<Boolean> sOwnWorkspaceZoomWrite = new ThreadLocal<>();
     private static volatile PathInterpolator zoomAnimInterpolator;
     private static volatile float sZoomScale = 1f, sZoomOffset, sZoomOffsetX;
     private static final long sZoomWatcherStarted = System.currentTimeMillis();
@@ -235,6 +237,12 @@ public class HostEntry implements IXposedHookLoadPackage {
         final Object globalLock;
         final Handler handler;
         final ZoomDispatch dispatch;
+        final ZoomStateRecovery recovery = new ZoomStateRecovery();
+        boolean appliedActive; // accessed under globalLock, never inferred from a requested tuple
+        int resetTraces;
+        int queryCleanupsPrevented; // accessed only under the actual WM global lock
+        int identityWriteRejects;
+        boolean recoveryErrorLogged;
 
         ZoomTarget(HostEntry owner, Object display, Object globalLock, Handler handler) {
             this.owner = owner;
@@ -318,6 +326,8 @@ public class HostEntry implements IXposedHookLoadPackage {
                     ? target.display : null;
         });
         installMagnificationSurfaceTracking(cl);
+        installWorkspaceZoomResetTrace(cl);
+        installAccessibilityRegionCleanupGuard(cl);
         hookMagnificationReplayAfterTransition(cl);
         // ColorOS owns its zoom/freeform policy; Xiaomi integration is not installed.
         installFixedMainRotationHooks(cl);
@@ -901,7 +911,326 @@ public class HostEntry implements IXposedHookLoadPackage {
                 }
                 target.dispatch.submit(target, request[0], request[1], request[2]);
             }
+            // Duplicate requests still verify real WM state; no repeated native write when healthy.
+            requestWorkspaceZoomCheck(target, selected.animationKey);
         }
+    }
+
+    /** Both animated and static leases describe a final tuple, never an animation frame. */
+    private static float[] workspaceLeaseTuple(ZoomChannelState.Request selected, long now) {
+        ZoomAnimCommand.Plan plan = ZoomAnimCommand.parse(selected.command,
+                selected.modified, sZoomWatcherStarted, now);
+        return plan == null ? ZoomCommand.read(selected.command, selected.modified, sZoomWatcherStarted, now)
+                : new float[]{plan.scale, plan.offsetY, plan.offsetX};
+    }
+
+    /** Observation only is periodic. Actual writes occur solely after proven identity loss. */
+    private static void requestWorkspaceZoomCheck(ZoomTarget target, String leaseKey) {
+        if (target == null || target != sZoomTarget) return;
+        long ticket = target.recovery.acquire(android.os.SystemClock.uptimeMillis());
+        if (ticket == 0L) return;
+        try {
+            if (target.handler.post(() -> checkWorkspaceZoom(target, leaseKey, ticket))) return;
+            throw new IllegalStateException("WM handler rejected workspace observation");
+        } catch (Throwable failure) {
+            target.recovery.release(ticket);
+            if (!target.recoveryErrorLogged) {
+                target.recoveryErrorLogged = true;
+                log("workspace zoom observation unavailable: " + failure);
+            }
+        }
+    }
+
+    private static void checkWorkspaceZoom(ZoomTarget target, String leaseKey, long ticket) {
+        try {
+            // These service queries may use Binder; never run them while holding the WM lock.
+            Context context = (Context) (sSystemContext != null ? sSystemContext : sWmsContext);
+            if (!MiStepEntryGuard.canOpen(context)) { target.recovery.suspend(); return; }
+            synchronized (target.globalLock) {
+                if (target != sZoomTarget || target.display != sDisplayContent
+                        || !target.recovery.current(ticket)) return;
+                if (!WorkspaceZoomRecovery.awakeUnlockedLocked(target.display, target.globalLock)) {
+                    target.recovery.suspend(); return;
+                }
+                synchronized (sZoomChannels) {
+                    long now = System.currentTimeMillis();
+                    ZoomChannelState.Request fresh = sZoomChannels.current(now);
+                    // A callback cannot resurrect a replaced command, exit, or an expired lease.
+                    if (!fresh.animationKey.equals(leaseKey)) return;
+                    float[] wanted = workspaceLeaseTuple(fresh, now);
+                    if (!ZoomStateRecovery.validActive(wanted[0], wanted[1], wanted[2])) {
+                        target.recovery.clearOwned(); return;
+                    }
+                    if (!target.appliedActive || !sZoomed || sZoomAnimator != null || sZoomFrameApply
+                            || sLiveZoomCommit != null || HomeTransitionMagnification.activeOn(target.display)
+                            || sNativeFreeformStart.isActiveOn(target.display)
+                            || sLiveSwapZoomSurfaces.isActiveOn(target.display)) return;
+                    Object host = WorkspaceZoomRecovery.hostLocked(target.display, target.globalLock);
+                    if (host == null) { target.recovery.suspend(); return; }
+                    float[] actual = WorkspaceZoomRecovery.tupleLocked(target.display, target.globalLock);
+                    if (ZoomStateRecovery.same(wanted[0], wanted[1], wanted[2],
+                            actual[0], actual[1], actual[2])) {
+                        if (ZoomStateRecovery.same(wanted[0], wanted[1], wanted[2],
+                                sZoomScale, sZoomOffset, sZoomOffsetX))
+                            target.recovery.claim(target, host, fresh.animationKey,
+                                    wanted[0], wanted[1], wanted[2]);
+                        return;
+                    }
+                    // An accessibility magnifier or any foreign nonidentity tuple owns itself.
+                    if (!ZoomStateRecovery.identity(actual[0], actual[1], actual[2])) {
+                        target.recovery.suspend(); return;
+                    }
+                    if (!target.recovery.ownsIdentityLoss(ticket, target, host, fresh.animationKey,
+                            wanted[0], wanted[1], wanted[2], actual[0], actual[1], actual[2])
+                            || !target.recovery.allowRepair(ticket, android.os.SystemClock.uptimeMillis())) return;
+                    // All guards and the write share the actual WM lock and current lease monitor.
+                    // Bypass request-only dedup, not WM's normal visual/input magnification path.
+                    target.owner.applyDisplayZoomLocked(target, wanted[0], wanted[1], wanted[2]);
+                    target.dispatch.takeOver(target, wanted[0], wanted[1], wanted[2]);
+                    log("workspace zoom repaired identity loss scale=" + wanted[0]
+                            + " y=" + wanted[1] + " x=" + wanted[2] + " lease=" + fresh.animationKey);
+                }
+            }
+        } catch (Throwable failure) {
+            if (!target.recoveryErrorLogged) {
+                target.recoveryErrorLogged = true;
+                log("workspace zoom check stopped safely: " + failure);
+            }
+        } finally { target.recovery.release(ticket); }
+    }
+
+    /** Record only a successfully applied, still-current final lease with a visible host. */
+    private static void rememberWorkspaceZoomLocked(ZoomTarget target, float scale, float y, float x) {
+        target.appliedActive = ZoomStateRecovery.validActive(scale, y, x);
+        if (!target.appliedActive) { target.recovery.clearOwned(); return; }
+        try {
+            synchronized (sZoomChannels) {
+                long now = System.currentTimeMillis();
+                ZoomChannelState.Request fresh = sZoomChannels.current(now);
+                float[] wanted = workspaceLeaseTuple(fresh, now);
+                float[] actual = WorkspaceZoomRecovery.tupleLocked(target.display, target.globalLock);
+                Object host = WorkspaceZoomRecovery.hostLocked(target.display, target.globalLock);
+                if (host != null && ZoomStateRecovery.same(scale, y, x, wanted[0], wanted[1], wanted[2])
+                        && ZoomStateRecovery.same(scale, y, x, actual[0], actual[1], actual[2]))
+                    target.recovery.claim(target, host, fresh.animationKey, scale, y, x);
+            }
+        } catch (Throwable ignored) { /* Missing reflection never grants recovery ownership. */ }
+    }
+
+    /**
+     * A read query can temporarily register fullscreen magnification and then unregister it.
+     * The ROM unconditionally sends identity while disabling that temporary bridge. Preserve
+     * our proven current WM tuple at the AccessibilityController boundary, BEFORE its caches,
+     * visual state or input state change. All lifecycle cleanup still runs normally.
+     */
+    private void installAccessibilityRegionCleanupGuard(ClassLoader cl) {
+        java.util.List<XC_MethodHook.Unhook> hooks = new java.util.ArrayList<>();
+        try {
+            Class<?> processor = XposedHelpers.findClass(
+                    "com.android.server.accessibility.magnification.MagnificationProcessor", cl);
+            Class<?> display = XposedHelpers.findClass(
+                    "com.android.server.accessibility.magnification.FullScreenMagnificationController$DisplayMagnification", cl);
+            Class<?> controller = XposedHelpers.findClass("com.android.server.wm.AccessibilityController", cl);
+            Class<?> spec = XposedHelpers.findClass("android.view.MagnificationSpec", cl);
+            XC_MethodHook readQuery = new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    p.setObjectExtra("mistep.a11yQuery", AccessibilityQueryCleanup.enterQuery(
+                            (Integer) p.args[0], p.method.getName()));
+                }
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    AccessibilityQueryCleanup.exitQuery((AccessibilityQueryCleanup.Query)
+                            p.getObjectExtra("mistep.a11yQuery"));
+                }
+            };
+            hooks.add(XposedHelpers.findAndHookMethod(processor, "getFullscreenMagnificationRegion",
+                    int.class, android.graphics.Region.class, boolean.class, readQuery));
+            hooks.add(XposedHelpers.findAndHookMethod(processor, "getCenterX",
+                    int.class, boolean.class, readQuery));
+            hooks.add(XposedHelpers.findAndHookMethod(processor, "getCenterY",
+                    int.class, boolean.class, readQuery));
+            hooks.add(XposedHelpers.findAndHookMethod(processor, "registerDisplayMagnificationIfNeeded",
+                    int.class, boolean.class, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    if (!p.hasThrowable() && Boolean.TRUE.equals(p.getResult()))
+                        AccessibilityQueryCleanup.registeredTemporarily((Integer) p.args[0]);
+                }
+            }));
+            hooks.add(XposedHelpers.findAndHookMethod(display, "unregister", boolean.class,
+                    new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        // Already in the accessibility monitor. Never acquire it from the WM hook.
+                        Object owner = XposedHelpers.getObjectField(p.thisObject, "this$0");
+                        Object lock = XposedHelpers.getObjectField(owner, "mLock");
+                        if (!Thread.holdsLock(lock)
+                                || !XposedHelpers.getBooleanField(p.thisObject, "mRegistered")
+                                || XposedHelpers.getBooleanField(p.thisObject, "mMagnificationActivated")
+                                || !identityMagnificationSpec(XposedHelpers.getObjectField(
+                                        p.thisObject, "mCurrentMagnificationSpec"))) return;
+                        Object bridge = XposedHelpers.getObjectField(p.thisObject, "mSpecAnimationBridge");
+                        if (!XposedHelpers.getBooleanField(bridge, "mEnabled")
+                                || !identityMagnificationSpec(XposedHelpers.getObjectField(
+                                        bridge, "mSentMagnificationSpec"))) return;
+                        p.setObjectExtra("mistep.a11yCleanup", AccessibilityQueryCleanup.enterCleanup(
+                                XposedHelpers.getIntField(p.thisObject, "mDisplayId"), true));
+                    } catch (Throwable ignored) { /* Unknown framework state must retain normal cleanup. */ }
+                }
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    AccessibilityQueryCleanup.exitCleanup((AccessibilityQueryCleanup.Cleanup)
+                            p.getObjectExtra("mistep.a11yCleanup"));
+                }
+            }));
+            hooks.add(XposedHelpers.findAndHookMethod(controller, "setMagnificationSpec",
+                    int.class, spec, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    ZoomTarget target = sZoomTarget;
+                    if (target == null || !sZoomed || Boolean.TRUE.equals(sOwnWorkspaceZoomWrite.get())
+                            || !Thread.holdsLock(target.globalLock)) return;
+                    int displayId = (Integer) p.args[0];
+                    try {
+                        String reject = identityWriteRejectReason(target, p.thisObject,
+                                displayId, p.args[1]);
+                        if (reject != null) {
+                            noteIdentityWriteReject(target, reject, displayId);
+                            return;
+                        }
+                        p.setResult(null);
+                        if (target.queryCleanupsPrevented < Integer.MAX_VALUE)
+                            target.queryCleanupsPrevented++;
+                        if (target.queryCleanupsPrevented <= 3
+                                || target.queryCleanupsPrevented % 16 == 0)
+                            log("workspace identity magnification write blocked count="
+                                    + target.queryCleanupsPrevented + " display=" + displayId
+                                    + " query=" + AccessibilityQueryCleanup.method());
+                    } catch (Throwable ignored) { /* Reflection failure must not block a system write. */ }
+                }
+            }));
+            log("workspace temporary accessibility query cleanup guard r2 armed");
+        } catch (Throwable failure) {
+            for (XC_MethodHook.Unhook hook : hooks) try { hook.unhook(); } catch (Throwable ignored) {}
+            log("workspace query cleanup guard unavailable; bounded recovery remains: " + failure);
+        }
+    }
+
+    private static boolean identityMagnificationSpec(Object spec) {
+        return spec != null && ZoomStateRecovery.identity(
+                XposedHelpers.getFloatField(spec, "scale"),
+                XposedHelpers.getFloatField(spec, "offsetY"),
+                XposedHelpers.getFloatField(spec, "offsetX"));
+    }
+
+    /**
+     * Local reads only, called with the WM global lock held. Returns null when an identity write
+     * would wipe the active Mi Step workspace zoom and must be skipped; otherwise a reason tag.
+     */
+    private static String identityWriteRejectReason(ZoomTarget target, Object controller,
+            int displayId, Object spec) {
+        if (target != sZoomTarget || target.display != sDisplayContent) return "stale-target";
+        if (!target.appliedActive) return "inactive";
+        if (sZoomAnimator != null) return "animator";
+        if (sZoomFrameApply) return "frame";
+        if (sLiveZoomCommit != null) return "commit";
+        if (HomeTransitionMagnification.activeOn(target.display)) return "home-transition";
+        if (sNativeFreeformStart.isActiveOn(target.display)) return "native-freeform";
+        if (sLiveSwapZoomSurfaces.isActiveOn(target.display)) return "live-swap";
+        if (!identityMagnificationSpec(spec)) return "not-identity";
+        if (!Integer.valueOf(displayId).equals(XposedHelpers.callMethod(target.display, "getDisplayId")))
+            return "display";
+        Object service = XposedHelpers.getObjectField(target.display, "mWmService");
+        if (XposedHelpers.getObjectField(service, "mAccessibilityController") != controller)
+            return "controller";
+        if (!WorkspaceZoomRecovery.awakeUnlockedLocked(target.display, target.globalLock))
+            return "not-awake";
+        synchronized (sZoomChannels) {
+            long now = System.currentTimeMillis();
+            ZoomChannelState.Request fresh = sZoomChannels.current(now);
+            float[] wanted = workspaceLeaseTuple(fresh, now);
+            if (!ZoomStateRecovery.validActive(wanted[0], wanted[1], wanted[2]))
+                return "no-active-lease";
+            if (!ZoomStateRecovery.same(wanted[0], wanted[1], wanted[2],
+                    sZoomScale, sZoomOffset, sZoomOffsetX)) return "lease-mismatch";
+            Object host = WorkspaceZoomRecovery.hostLocked(target.display, target.globalLock);
+            if (host == null) return "no-host";
+            float[] actual = WorkspaceZoomRecovery.tupleLocked(target.display, target.globalLock);
+            if (!target.recovery.ownsCurrent(target, host, fresh.animationKey,
+                    wanted[0], wanted[1], wanted[2], actual[0], actual[1], actual[2]))
+                return "not-owner";
+        }
+        return null;
+    }
+
+    private static void noteIdentityWriteReject(ZoomTarget target, String reason, int displayId) {
+        if (target.identityWriteRejects < Integer.MAX_VALUE) target.identityWriteRejects++;
+        if (target.identityWriteRejects <= 5 || target.identityWriteRejects % 32 == 0)
+            log("workspace identity write left untouched reason=" + reason + " display=" + displayId);
+    }
+
+    /** Only local reads under the existing WM lock. Never call a service or grab an a11y lock here. */
+    private static boolean preserveWorkspaceQueryCleanupLocked(ZoomTarget target,
+            Object controller, int displayId, Object spec) {
+        if (!Thread.holdsLock(target.globalLock) || !AccessibilityQueryCleanup.protects(displayId)
+                || target != sZoomTarget || target.display != sDisplayContent
+                || !target.appliedActive || !sZoomed || Boolean.TRUE.equals(sOwnWorkspaceZoomWrite.get())
+                || sZoomAnimator != null || sZoomFrameApply || sLiveZoomCommit != null
+                || HomeTransitionMagnification.activeOn(target.display)
+                || sNativeFreeformStart.isActiveOn(target.display)
+                || sLiveSwapZoomSurfaces.isActiveOn(target.display)
+                || !identityMagnificationSpec(spec)) return false;
+        if (!Integer.valueOf(displayId).equals(XposedHelpers.callMethod(target.display, "getDisplayId")))
+            return false;
+        Object service = XposedHelpers.getObjectField(target.display, "mWmService");
+        if (XposedHelpers.getObjectField(service, "mAccessibilityController") != controller
+                || !WorkspaceZoomRecovery.awakeUnlockedLocked(target.display, target.globalLock)) return false;
+        synchronized (sZoomChannels) {
+            long now = System.currentTimeMillis();
+            ZoomChannelState.Request fresh = sZoomChannels.current(now);
+            float[] wanted = workspaceLeaseTuple(fresh, now);
+            if (!ZoomStateRecovery.validActive(wanted[0], wanted[1], wanted[2])
+                    || !ZoomStateRecovery.same(wanted[0], wanted[1], wanted[2],
+                            sZoomScale, sZoomOffset, sZoomOffsetX)) return false;
+            Object host = WorkspaceZoomRecovery.hostLocked(target.display, target.globalLock);
+            if (host == null) return false;
+            float[] actual = WorkspaceZoomRecovery.tupleLocked(target.display, target.globalLock);
+            return target.recovery.ownsCurrent(target, host, fresh.animationKey,
+                    wanted[0], wanted[1], wanted[2], actual[0], actual[1], actual[2]);
+        }
+    }
+
+    /** Diagnostic only: observe the first three external resets; never block a system call. */
+    private void installWorkspaceZoomResetTrace(ClassLoader cl) {
+        try {
+            Class<?> display = XposedHelpers.findClass("com.android.server.wm.DisplayContent", cl);
+            Class<?> spec = XposedHelpers.findClass("android.view.MagnificationSpec", cl);
+            XposedHelpers.findAndHookMethod(display, "applyMagnificationSpec", spec, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    ZoomTarget target = sZoomTarget;
+                    if (target == null || target.display != p.thisObject || !sZoomed
+                            || Boolean.TRUE.equals(sOwnWorkspaceZoomWrite.get())
+                            || !Thread.holdsLock(target.globalLock) || p.args[0] == null) return;
+                    try {
+                        if (XposedHelpers.getFloatField(p.args[0], "scale") != 1f || target.resetTraces >= 3) return;
+                        target.resetTraces++;
+                        StringBuilder caller = new StringBuilder();
+                        for (StackTraceElement frame : new Throwable().getStackTrace()) {
+                            if (caller.length() > 1800) break;
+                            caller.append(" <- ").append(frame);
+                        }
+                        log("external workspace magnification reset; expected=" + sZoomScale + ","
+                                + sZoomOffset + "," + sZoomOffsetX + " bounds="
+                                + XposedHelpers.callMethod(target.display, "getBounds") + caller);
+                    } catch (Throwable ignored) { /* tracing cannot change WMS behavior */ }
+                }
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    ZoomTarget target = sZoomTarget;
+                    if (p.hasThrowable() || target == null || target.display != p.thisObject
+                            || Boolean.TRUE.equals(sOwnWorkspaceZoomWrite.get()) || !sZoomed) return;
+                    synchronized (sZoomChannels) {
+                        requestWorkspaceZoomCheck(target, sZoomChannels.current(System.currentTimeMillis()).animationKey);
+                    }
+                }
+            });
+            log("workspace zoom state verification and bounded external-reset trace armed");
+        } catch (Throwable failure) { log("workspace reset trace unavailable; lease checks remain: " + failure); }
     }
 
     /** Preserve active WM magnification after Shell resets its transition targets. */
@@ -2630,7 +2959,13 @@ public class HostEntry implements IXposedHookLoadPackage {
                 java.util.concurrent.Executor executor = runnable -> target.handler.post(runnable);
                 XposedHelpers.callMethod(pending, "addTransactionCommittedListener", executor, callback);
             }
-            XposedHelpers.callMethod(dc, "applyMagnificationSpec", spec);
+            Boolean previousWrite = sOwnWorkspaceZoomWrite.get();
+            sOwnWorkspaceZoomWrite.set(Boolean.TRUE);
+            try { XposedHelpers.callMethod(dc, "applyMagnificationSpec", spec); }
+            finally {
+                if (previousWrite == null) sOwnWorkspaceZoomWrite.remove();
+                else sOwnWorkspaceZoomWrite.set(previousWrite);
+            }
         } catch (Throwable error) {
             sZoomed = previous;
             sNativeLandscapeState = previousLandscapeState;
@@ -2640,6 +2975,7 @@ public class HostEntry implements IXposedHookLoadPackage {
         sZoomScale = scale;
         sZoomOffset = offsetY;
         sZoomOffsetX = offsetX;
+        rememberWorkspaceZoomLocked(target, scale, offsetY, offsetX);
         if (previous != sZoomed) MiStepWallpaperScale.refresh(dc);
         if (commit != null) commit.applied = true;
         // An already visible OEM freeform need not trigger assignChildLayers

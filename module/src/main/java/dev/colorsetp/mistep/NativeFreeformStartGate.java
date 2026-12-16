@@ -10,6 +10,10 @@ final class NativeFreeformStartGate {
         return true;
     }
 
+    boolean isActiveOn(Object display) {
+        return this.display == display && transaction != null;
+    }
+
     Object route(Object container, Object display, Object transaction, boolean finalSnapshot) {
         return !finalSnapshot && container == display && this.display == display
                 && this.transaction != null ? this.transaction : transaction;

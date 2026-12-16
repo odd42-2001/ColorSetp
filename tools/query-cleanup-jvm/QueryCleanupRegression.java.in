@@ -1,0 +1,250 @@
+package dev.colorsetp.mistep;
+
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import android.view.WindowManager;
+import de.robv.android.xposed.XposedHelpers;
+
+/** Only the new cleanup patch. Android/WMS/Xposed are in-process fakes. */
+public final class QueryCleanupRegression {
+    static int cases, checks, failures;
+    static final float S=.75f, Y=693f, X=360f;
+    static final long sZoomWatcherStarted=System.currentTimeMillis()-120000;
+    static ZoomChannelState sZoomChannels;
+    static ZoomTarget sZoomTarget;
+    static Object sDisplayContent, sZoomAnimator, sLiveZoomCommit;
+    static boolean sZoomed, sZoomFrameApply;
+    static float sZoomScale, sZoomOffset, sZoomOffsetX;
+    static final ThreadLocal<Boolean> sOwnWorkspaceZoomWrite=new ThreadLocal<>();
+    static ActiveGate sNativeFreeformStart, sLiveSwapZoomSurfaces;
+    static void check(boolean ok,String message) { checks++; if(!ok) throw new AssertionError(message); }
+    static void test(String name,Runnable action) {
+        cases++;
+        try { action.run(); System.out.println("PASS "+name); }
+        catch(Throwable t) { failures++; System.out.println("FAIL "+name+": "+t); t.printStackTrace(System.out); }
+    }
+    static class Spec { float scale,offsetY,offsetX; Spec(float s,float y,float x){scale=s;offsetY=y;offsetX=x;} }
+    static class Policy { boolean locked; boolean isKeyguardLocked(){return locked;} }
+    static class Service { Object mAccessibilityController=new Object(); Map<Object,Object> mWindowMap=new LinkedHashMap<>(); Policy mPolicy=new Policy(); }
+    static class Display { Service mWmService=new Service(); boolean mSleeping; Object mMagnificationSpec=new Spec(S,Y,X); int id=7; int getDisplayId(){return id;} }
+    static class Window {
+        Display display; boolean visible=true;
+        WindowManager.LayoutParams mAttrs=new WindowManager.LayoutParams();
+        Window(Display d) {display=d;mAttrs.packageName="com.android.systemui";mAttrs.type=WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;mAttrs.title="MiStepHost";}
+        Object getDisplayContent(){return display;} boolean isVisible(){return visible;}
+    }
+    static class ActiveGate { Object display; boolean isActiveOn(Object d){return display==d;} }
+    static class HomeTransitionMagnification { static Object display; static boolean activeOn(Object d){return display==d;} }
+    static class ZoomTarget {
+        final Display display; final Object globalLock=new Object(); final ZoomStateRecovery recovery=new ZoomStateRecovery();
+        boolean appliedActive=true;
+        ZoomTarget(Display d){display=d;}
+    }
+__PRODUCTION_METHODS__
+
+    static void query(int display,Runnable body) {
+        AccessibilityQueryCleanup.Query q=AccessibilityQueryCleanup.enterQuery(display,"getMagnificationRegion");
+        try {
+            AccessibilityQueryCleanup.registeredTemporarily(display);
+            AccessibilityQueryCleanup.Cleanup c=AccessibilityQueryCleanup.enterCleanup(display,true);
+            try { body.run(); } finally { AccessibilityQueryCleanup.exitCleanup(c); }
+        } finally { AccessibilityQueryCleanup.exitQuery(q); }
+    }
+    static void clean() {
+        check("none".equals(AccessibilityQueryCleanup.method()),"query ThreadLocal removed");
+        check(!AccessibilityQueryCleanup.protects(7),"cleanup ThreadLocal does not protect");
+        check(AccessibilityQueryCleanup.enterCleanup(7,true)==null,"no orphan registration");
+    }
+    static String state(ZoomStateRecovery r) {
+        try {
+            StringBuilder b=new StringBuilder();
+            for(var f:ZoomStateRecovery.class.getDeclaredFields()) {
+                if(java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                f.setAccessible(true);b.append(f.getName()).append('=').append(f.get(r)).append(';');
+            }
+            return b.toString();
+        } catch(Exception e){throw new AssertionError(e);}
+    }
+    static class Owned {
+        Object t=new Object(), h=new Object(); String k="lease"; ZoomStateRecovery r=new ZoomStateRecovery();
+        Owned(){r.claim(t,h,k,S,Y,X);}
+        boolean owns(){return r.ownsCurrent(t,h,k,S,Y,X,S,Y,X);}
+    }
+    static class Fixture {
+        Display d=new Display(); Window h=new Window(d); ZoomTarget t=new ZoomTarget(d); String key;
+        Fixture() {
+            sOwnWorkspaceZoomWrite.remove();sZoomAnimator=sLiveZoomCommit=null;sZoomFrameApply=false;sZoomed=true;
+            HomeTransitionMagnification.display=null;sNativeFreeformStart=new ActiveGate();sLiveSwapZoomSurfaces=new ActiveGate();
+            sZoomTarget=t;sDisplayContent=d;sZoomScale=S;sZoomOffset=Y;sZoomOffsetX=X;
+            d.mWmService.mWindowMap.put("host",h);
+            long now=System.currentTimeMillis();sZoomChannels=new ZoomChannelState(sZoomWatcherStarted);
+            if(!sZoomChannels.offer("0.75 693 360",now,now))throw new AssertionError("fixture lease");
+            key=sZoomChannels.current(now).animationKey;t.recovery.claim(t,h,key,S,Y,X);
+        }
+        boolean guard(){synchronized(t.globalLock){return preserveWorkspaceQueryCleanupLocked(t,d.mWmService.mAccessibilityController,7,new Spec(1,0,0));}}
+    }
+    static void blocked(String name,Consumer<Fixture> mutation) {
+        test("wiring rejects "+name,()->{
+            Fixture f=new Fixture();mutation.accept(f);String before=state(f.t.recovery);
+            query(7,()->check(!f.guard(),name+" must not protect"));
+            check(before.equals(state(f.t.recovery)),"denial does not mutate ownership/budget");clean();
+        });
+    }
+    public static void main(String[] args) {
+        test("empty thread has no provenance",QueryCleanupRegression::clean);
+        test("query alone and unsuccessful/mismatched register never protect",()->{
+            var q=AccessibilityQueryCleanup.enterQuery(7,"getScale");
+            try {
+                check("getScale".equals(AccessibilityQueryCleanup.method()),"method retained");
+                check(AccessibilityQueryCleanup.enterCleanup(7,true)==null,"register result false/no call");
+                AccessibilityQueryCleanup.registeredTemporarily(8);
+                check(AccessibilityQueryCleanup.enterCleanup(7,true)==null,"different display registration ignored");
+                check(!AccessibilityQueryCleanup.protects(7),"query alone insufficient");
+            } finally {AccessibilityQueryCleanup.exitQuery(q);}clean();
+        });
+        test("temporary registration requires passive matching cleanup",()->{
+            var q=AccessibilityQueryCleanup.enterQuery(7,"getScale");
+            try {
+                AccessibilityQueryCleanup.registeredTemporarily(7);
+                check(AccessibilityQueryCleanup.enterCleanup(7,false)==null,"active magnification not passive");
+                check(AccessibilityQueryCleanup.enterCleanup(8,true)==null,"wrong display cleanup");
+                check(!AccessibilityQueryCleanup.protects(7),"register without cleanup insufficient");
+                var c=AccessibilityQueryCleanup.enterCleanup(7,true);
+                try {check(c!=null&&AccessibilityQueryCleanup.protects(7),"matched cleanup protected");check(!AccessibilityQueryCleanup.protects(8),"display isolation");}
+                finally {AccessibilityQueryCleanup.exitCleanup(c);}
+                check(!AccessibilityQueryCleanup.protects(7),"cleanup removes protection");
+            }finally{AccessibilityQueryCleanup.exitQuery(q);}clean();
+        });
+        test("nested query restores outer and does not inherit registration",()->query(7,()->{
+            var inner=AccessibilityQueryCleanup.enterQuery(7,"getRegion");
+            try {
+                check(!AccessibilityQueryCleanup.protects(7),"outer cleanup cannot cover inner query");
+                check(AccessibilityQueryCleanup.enterCleanup(7,true)==null,"inner registration not inherited");
+                AccessibilityQueryCleanup.registeredTemporarily(7);
+                var c=AccessibilityQueryCleanup.enterCleanup(7,true);
+                try{check(AccessibilityQueryCleanup.protects(7),"inner cleanup independently protected");}
+                finally{AccessibilityQueryCleanup.exitCleanup(c);}
+                check(!AccessibilityQueryCleanup.protects(7),"outer cleanup still cannot cover inner");
+            }finally{AccessibilityQueryCleanup.exitQuery(inner);}
+            check(AccessibilityQueryCleanup.protects(7),"outer restored");
+            check("getMagnificationRegion".equals(AccessibilityQueryCleanup.method()),"outer method restored");
+        }));
+        test("nested cross-display query and cleanup restore outer",()->query(7,()->{
+            query(8,()->{check(AccessibilityQueryCleanup.protects(8),"inner display protected");check(!AccessibilityQueryCleanup.protects(7),"outer display not protected inside inner");});
+            check(AccessibilityQueryCleanup.protects(7),"outer display restored");check(!AccessibilityQueryCleanup.protects(8),"inner display removed");
+        }));
+        test("nested cleanup out-of-order exits are no-op",()->query(7,()->{
+            var a=AccessibilityQueryCleanup.enterCleanup(7,true);var b=AccessibilityQueryCleanup.enterCleanup(7,true);
+            AccessibilityQueryCleanup.exitCleanup(a);AccessibilityQueryCleanup.exitCleanup(null);
+            check(AccessibilityQueryCleanup.protects(7),"stale exit cannot pop current");
+            AccessibilityQueryCleanup.exitCleanup(b);check(AccessibilityQueryCleanup.protects(7),"parent cleanup restored");
+            AccessibilityQueryCleanup.exitCleanup(a);check(AccessibilityQueryCleanup.protects(7),"fixture cleanup restored");
+        }));
+        test("query out-of-order exit cannot clear inner",()->{
+            var a=AccessibilityQueryCleanup.enterQuery(7,"outer");var b=AccessibilityQueryCleanup.enterQuery(8,"inner");
+            AccessibilityQueryCleanup.exitQuery(a);AccessibilityQueryCleanup.exitQuery(null);
+            check("inner".equals(AccessibilityQueryCleanup.method()),"stale query exit ignored");
+            AccessibilityQueryCleanup.exitQuery(b);check("outer".equals(AccessibilityQueryCleanup.method()),"outer restored");
+            AccessibilityQueryCleanup.exitQuery(a);clean();
+        });
+        test("exception finally clears query and cleanup including nested failure",()->{
+            try{query(7,()->query(8,()->{throw new IllegalStateException("injected cleanup failure");}));throw new AssertionError("exception missing");}
+            catch(IllegalStateException expected){check("injected cleanup failure".equals(expected.getMessage()),"original exception retained");}
+            clean();query(7,()->check(AccessibilityQueryCleanup.protects(7),"later query still works"));clean();
+        });
+        test("cross-thread queries and cleanup isolated",()->query(7,()->{
+            CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);AtomicReference<Throwable> error=new AtomicReference<>();
+            Thread worker=new Thread(()->{
+                try{check("none".equals(AccessibilityQueryCleanup.method()),"query not inherited");check(!AccessibilityQueryCleanup.protects(7),"cleanup not inherited");
+                    query(8,()->{entered.countDown();try{if(!release.await(3,TimeUnit.SECONDS))throw new AssertionError("main timeout");}catch(InterruptedException e){throw new AssertionError(e);}if(!AccessibilityQueryCleanup.protects(8))throw new AssertionError("worker state lost");});
+                    if(!"none".equals(AccessibilityQueryCleanup.method())||AccessibilityQueryCleanup.protects(8))throw new AssertionError("worker leak");
+                }catch(Throwable t){error.set(t);entered.countDown();}
+            });worker.start();
+            try{check(entered.await(3,TimeUnit.SECONDS),"worker entered");check(AccessibilityQueryCleanup.protects(7),"worker cannot affect main cleanup");check(!AccessibilityQueryCleanup.protects(8),"worker cleanup invisible");}
+            catch(InterruptedException e){throw new AssertionError(e);}finally{release.countDown();}
+            try{worker.join(3500);}catch(InterruptedException e){throw new AssertionError(e);}
+            check(!worker.isAlive(),"worker completed");check(error.get()==null,"worker success: "+error.get());
+        }));
+        test("ownsCurrent matching binding is pure read without repair ticket",()->{
+            Owned o=new Owned();String before=state(o.r);for(int i=0;i<20;i++)check(o.owns(),"matching ownership");check(before.equals(state(o.r)),"all recovery fields unchanged");
+        });
+        test("ownsCurrent rejects target host lease mismatches",()->{
+            Owned o=new Owned();check(!o.r.ownsCurrent(new Object(),o.h,o.k,S,Y,X,S,Y,X),"target identity");
+            check(!o.r.ownsCurrent(o.t,new Object(),o.k,S,Y,X,S,Y,X),"host identity");
+            check(!o.r.ownsCurrent(o.t,o.h,"other",S,Y,X,S,Y,X),"lease mismatch");
+            check(!o.r.ownsCurrent(o.t,o.h,null,S,Y,X,S,Y,X),"null lease");check(o.owns(),"failures preserve owner");
+        });
+        test("ownsCurrent rejects foreign tuple actual loss and real magnification",()->{
+            Owned o=new Owned();
+            for(float[] a:new float[][]{{.6f,Y,X},{S,Y+2,X},{S,Y,X+2},{1,0,0},{2,0,0},{Float.NaN,Y,X}})
+                check(!o.r.ownsCurrent(o.t,o.h,o.k,S,Y,X,a[0],a[1],a[2]),"foreign actual tuple");
+            check(!o.r.ownsCurrent(o.t,o.h,o.k,.6f,Y,X,S,Y,X),"foreign expected tuple");
+            check(!o.r.ownsCurrent(o.t,o.h,o.k,1,0,0,1,0,0),"expected identity not active");
+        });
+        test("guard does not consume or refund repair budget",()->{
+            Owned o=new Owned();long ticket=o.r.acquire(1000);check(ticket!=0,"ticket");
+            check(o.r.allowRepair(ticket,1000),"first repair before guard");String before=state(o.r);
+            for(int i=0;i<20;i++)check(o.owns(),"read-only guard");check(before.equals(state(o.r)),"budget and backoff unchanged");
+            check(!o.r.allowRepair(ticket,1499),"guard cannot refund backoff");check(o.r.allowRepair(ticket,1500),"second repair available");
+            check(o.r.allowRepair(ticket,2500),"third repair available");before=state(o.r);check(o.owns(),"protection independent of exhausted repair budget");
+            check(before.equals(state(o.r)),"no refund at cap");check(!o.r.allowRepair(ticket,10000),"cap still three");
+        });
+        test("suspend and exit remove ownership without guard revival",()->{
+            Owned o=new Owned();long ticket=o.r.acquire(1000);o.r.allowRepair(ticket,1000);o.r.allowRepair(ticket,1500);o.r.allowRepair(ticket,2500);
+            o.r.suspend();check(!o.owns(),"suspend disables guard");o.r.claim(o.t,o.h,o.k,S,Y,X);
+            check(o.owns(),"explicit successful write can reclaim");long next=o.r.acquire(10000);check(!o.r.allowRepair(next,10000),"same binding suspend/reclaim does not refund");
+            o.r.clearOwned();check(!o.owns(),"exit disables guard");
+        });
+        test("identityMagnificationSpec exact semantics",()->{
+            check(identityMagnificationSpec(new Spec(1,0,0)),"identity");check(!identityMagnificationSpec(null),"null not identity");
+            check(!identityMagnificationSpec(new Spec(2,0,0)),"real magnification");check(!identityMagnificationSpec(new Spec(1,1,0)),"translated identity");
+            check(!identityMagnificationSpec(new Spec(Float.NaN,0,0)),"NaN");
+        });
+        test("wiring matching cleanup protects under WM lock without state mutation",()->{
+            Fixture f=new Fixture();String before=state(f.t.recovery);query(7,()->{check(f.guard(),"matching admitted cleanup");check(f.guard(),"repeat admission");});
+            check(before.equals(state(f.t.recovery)),"full guard read-only");clean();
+        });
+        test("wiring requires WM lock and query provenance",()->{
+            Fixture f=new Fixture();query(7,()->check(!preserveWorkspaceQueryCleanupLocked(f.t,f.d.mWmService.mAccessibilityController,7,new Spec(1,0,0)),"WM lock required"));
+            check(!f.guard(),"outside cleanup cannot protect");clean();
+        });
+        test("wiring rejects wrong controller display and reset tuple",()->{
+            Fixture f=new Fixture();query(7,()->{synchronized(f.t.globalLock){
+                check(!preserveWorkspaceQueryCleanupLocked(f.t,new Object(),7,new Spec(1,0,0)),"controller identity");
+                check(!preserveWorkspaceQueryCleanupLocked(f.t,f.d.mWmService.mAccessibilityController,8,new Spec(1,0,0)),"query display mismatch");
+                check(!preserveWorkspaceQueryCleanupLocked(f.t,f.d.mWmService.mAccessibilityController,7,new Spec(2,0,0)),"real requested magnification");
+                check(!preserveWorkspaceQueryCleanupLocked(f.t,f.d.mWmService.mAccessibilityController,7,null),"null requested spec");
+            }});
+        });
+        blocked("display ID mismatch",f->f.d.id=8);
+        blocked("stale target",f->sZoomTarget=new ZoomTarget(f.d));
+        blocked("stale display",f->sDisplayContent=new Display());
+        blocked("inactive target",f->f.t.appliedActive=false);
+        blocked("workspace exited",f->sZoomed=false);
+        blocked("own write",f->sOwnWorkspaceZoomWrite.set(true));
+        blocked("animator",f->sZoomAnimator=new Object());
+        blocked("frame apply",f->sZoomFrameApply=true);
+        blocked("live commit",f->sLiveZoomCommit=new Object());
+        blocked("home animation",f->HomeTransitionMagnification.display=f.d);
+        blocked("native freeform start",f->sNativeFreeformStart.display=f.d);
+        blocked("surface swap",f->sLiveSwapZoomSurfaces.display=f.d);
+        blocked("keyguard",f->f.d.mWmService.mPolicy.locked=true);
+        blocked("sleep",f->f.d.mSleeping=true);
+        blocked("hidden host",f->f.h.visible=false);
+        blocked("foreign host",f->{f.d.mWmService.mWindowMap.clear();f.d.mWmService.mWindowMap.put("new",new Window(f.d));});
+        blocked("real magnification",f->f.d.mMagnificationSpec=new Spec(2,0,0));
+        blocked("actual identity loss",f->f.d.mMagnificationSpec=null);
+        blocked("foreign current tuple",f->f.d.mMagnificationSpec=new Spec(.6f,Y,X));
+        blocked("foreign expected tuple",f->sZoomOffsetX=X+2);
+        blocked("foreign lease binding",f->f.t.recovery.claim(f.t,f.h,"foreign",S,Y,X));
+        blocked("suspended ownership",f->f.t.recovery.suspend());
+        blocked("cleared exit ownership",f->f.t.recovery.clearOwned());
+        blocked("expired lease",f->{long old=System.currentTimeMillis()-16000;sZoomChannels=new ZoomChannelState(sZoomWatcherStarted);if(!sZoomChannels.offer("0.75 693 360",old,old))throw new AssertionError("expired fixture");});
+        blocked("explicit exit lease",f->{long now=System.currentTimeMillis();sZoomChannels=new ZoomChannelState(sZoomWatcherStarted);sZoomChannels.offer("1 0 0",now,now);});
+        test("final ThreadLocal cleanup",QueryCleanupRegression::clean);
+        System.out.println("SUMMARY cases="+cases+" checks="+checks+" failures="+failures);
+        if(failures!=0)throw new AssertionError("r2 failures="+failures);
+    }
+}

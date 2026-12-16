@@ -1,0 +1,281 @@
+package dev.colorsetp.mistep;
+
+import java.util.*;
+import android.view.WindowManager;
+
+/** Extracted production recovery methods; surrounding Android/WMS services are fakes. */
+public final class WorkspaceRecoveryRegression {
+    static int checks, cases, failures;
+    static final long sZoomWatcherStarted = System.currentTimeMillis() - 120_000L;
+    static ZoomChannelState sZoomChannels;
+    static ZoomTarget sZoomTarget;
+    static Object sDisplayContent, sSystemContext, sWmsContext;
+    static Object sZoomAnimator, sLiveZoomCommit;
+    static boolean sZoomed, sZoomFrameApply;
+    static float sZoomScale, sZoomOffset, sZoomOffsetX;
+    static String sZoomLastTargetNull, sZoomLastDispatched;
+    static NativeFreeformStartGate sNativeFreeformStart;
+    static ActiveGate sLiveSwapZoomSurfaces;
+    static final List<String> logs = new ArrayList<>();
+    static final float SCALE=.75f, Y=693f, X=360f;
+
+    static void check(boolean condition, String why) {
+        checks++;
+        if (!condition) throw new AssertionError(why);
+    }
+    static void log(String text) { logs.add(text); }
+    static void test(String name, Runnable run) {
+        cases++;
+        try { run.run(); System.out.println("PASS " + name); }
+        catch (Throwable error) { failures++; System.out.println("FAIL " + name + ": " + error); }
+    }
+    static class Context { boolean allowed=true, fail; Runnable beforeReturn; }
+    static class MiStepEntryGuard {
+        static boolean canOpen(Context context) {
+            if (sZoomTarget != null)
+                check(!Thread.holdsLock(sZoomTarget.globalLock), "service admission must be outside WM lock");
+            if (context.fail) throw new IllegalStateException("fake service unavailable");
+            if (context.beforeReturn != null) { Runnable r=context.beforeReturn; context.beforeReturn=null; r.run(); }
+            return context.allowed;
+        }
+    }
+    static class Handler {
+        static Handler current;
+        ArrayDeque<Runnable> queue=new ArrayDeque<>();
+        boolean reject, fail;
+        boolean post(Runnable action) {
+            if (fail) throw new IllegalStateException("fake post failure");
+            if (reject) return false;
+            queue.add(action); return true;
+        }
+        void flush() {
+            int cap=40;
+            while (!queue.isEmpty()) {
+                if (--cap < 0) throw new AssertionError("unbounded handler loop");
+                Handler old=current; current=this;
+                try { queue.remove().run(); } finally { current=old; }
+            }
+        }
+    }
+    static class Policy {
+        boolean locked, fail;
+        boolean isKeyguardLocked() {
+            if (fail) throw new IllegalStateException("fake policy unavailable");
+            return locked;
+        }
+    }
+    static class Service { Object mWindowMap=new LinkedHashMap<Object,Object>(); Policy mPolicy=new Policy(); }
+    static class Display { Service mWmService=new Service(); boolean mSleeping; Object mMagnificationSpec=new Spec(SCALE,Y,X); }
+    static class Spec {
+        float scale, offsetY, offsetX;
+        Spec(float s,float y,float x) { scale=s; offsetY=y; offsetX=x; }
+    }
+    static class Window {
+        Display display;
+        WindowManager.LayoutParams mAttrs=new WindowManager.LayoutParams();
+        boolean visible=true, fail;
+        Window(Display display) {
+            this.display=display; mAttrs.packageName="com.android.systemui";
+            mAttrs.type=WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY; mAttrs.title="MiStepHost";
+        }
+        Object getDisplayContent() { return display; }
+        boolean isVisible() { if(fail) throw new IllegalStateException("fake window unavailable"); return visible; }
+    }
+    static class ActiveGate {
+        Object display;
+        boolean isActiveOn(Object candidate) { return display==candidate; }
+    }
+    static class HomeTransitionMagnification {
+        static Object display;
+        static boolean activeOn(Object candidate) { return display==candidate; }
+    }
+    static class ZoomTarget {
+        final WorkspaceRecoveryRegression owner=new WorkspaceRecoveryRegression();
+        final Display display;
+        final Object globalLock=new Object();
+        final Handler handler=new Handler();
+        final ZoomStateRecovery recovery=new ZoomStateRecovery();
+        final ZoomDispatch dispatch;
+        boolean appliedActive, recoveryErrorLogged, failWrite;
+        int writes, attempts, animSubmits;
+        boolean writeHeldLeaseLock;
+        ZoomTarget(Display display) {
+            this.display=display;
+            dispatch=new ZoomDispatch(handler::post, globalLock,
+                (identity,s,y,x) -> { if(sZoomTarget==identity) owner.applyDisplayZoomLocked(this,s,y,x); },
+                error -> log("dispatch error: "+error));
+        }
+        void submitAnim(ZoomAnimCommand.Plan plan, String key) { animSubmits++; }
+    }
+    // A fake write boundary, not production applyDisplayZoomLocked. Tests verify that the
+    // extracted recovery method invokes the existing boundary under the expected locks.
+    void applyDisplayZoomLocked(ZoomTarget target,float scale,float y,float x) {
+        check(Handler.current==target.handler, "write uses target handler");
+        check(Thread.holdsLock(target.globalLock), "write holds target WM lock");
+        target.writeHeldLeaseLock=Thread.holdsLock(sZoomChannels);
+        target.attempts++;
+        if(target.failWrite) throw new IllegalStateException("fake native write failure");
+        target.display.mMagnificationSpec=scale==1f ? null : new Spec(scale,y,x);
+        sZoomScale=scale; sZoomOffset=y; sZoomOffsetX=x; sZoomed=scale!=1f;
+        rememberWorkspaceZoomLocked(target,scale,y,x);
+        target.writes++;
+    }
+
+__PRODUCTION_METHODS__
+
+    static class Fixture {
+        final Display display=new Display();
+        final Window host=new Window(display);
+        final Context context=new Context();
+        final ZoomTarget target;
+        final String key;
+        Fixture() {
+            logs.clear(); sZoomChannels=new ZoomChannelState(sZoomWatcherStarted);
+            sZoomAnimator=sLiveZoomCommit=null; sZoomFrameApply=false; sZoomed=true;
+            sNativeFreeformStart=new NativeFreeformStartGate(); sLiveSwapZoomSurfaces=new ActiveGate();
+            HomeTransitionMagnification.display=null;
+            sZoomLastTargetNull=sZoomLastDispatched=null;
+            sSystemContext=context; sWmsContext=null;
+            sZoomScale=SCALE; sZoomOffset=Y; sZoomOffsetX=X;
+            android.os.SystemClock.now=10_000L;
+            target=new ZoomTarget(display); sZoomTarget=target; sDisplayContent=display;
+            windows().put(new Object(),host);
+            long now=System.currentTimeMillis()-10L;
+            if(!sZoomChannels.offer("0.75 693 360",now,now)) throw new AssertionError("fixture lease rejected");
+            key=sZoomChannels.current(now).animationKey;
+            synchronized(target.globalLock) {
+                rememberWorkspaceZoomLocked(target,SCALE,Y,X);
+                target.dispatch.takeOver(target,SCALE,Y,X);
+            }
+        }
+        @SuppressWarnings("unchecked") Map<Object,Object> windows() { return (Map<Object,Object>)display.mWmService.mWindowMap; }
+        void lose() { display.mMagnificationSpec=null; }
+        void request() { requestWorkspaceZoomCheck(target,key); }
+        void run() { request(); target.handler.flush(); }
+        void tick() { android.os.SystemClock.now+=2_000L; }
+        void noWrites(String reason) { check(target.writes==0 && target.attempts==0,reason); }
+        long freshTicket() { tick(); return target.recovery.acquire(android.os.SystemClock.now); }
+    }
+    static void noRepairDuring(java.util.function.Consumer<Fixture> mutation,String reason) {
+        Fixture f=new Fixture(); f.lose(); f.request(); mutation.accept(f); f.target.handler.flush(); f.noWrites(reason);
+        check(f.target.handler.queue.isEmpty(), "blocked callback does not self-reschedule");
+    }
+    public static void main(String[] args) {
+        test("healthy duplicate does not write",()->{
+            Fixture f=new Fixture(); dispatchCurrentZoom(); f.target.handler.flush(); f.noWrites("healthy duplicate is observation only");
+        });
+        test("identity loss repairs via handler and shared locks",()->{
+            Fixture f=new Fixture(); f.lose(); f.run();
+            check(f.target.writes==1,"exactly one repair"); check(f.target.writeHeldLeaseLock,"lease lock held across write");
+            synchronized(f.target.globalLock) {
+                float[] tuple=WorkspaceZoomRecovery.tupleLocked(f.display,f.target.globalLock);
+                check(ZoomStateRecovery.same(SCALE,Y,X,tuple[0],tuple[1],tuple[2]),"repaired target tuple");
+            }
+        });
+        test("duplicate dispatch still checks actual state",()->{
+            Fixture f=new Fixture(); f.lose(); dispatchCurrentZoom(); f.target.handler.flush();
+            check(f.target.writes==1,"request dedup must not swallow identity-loss observation");
+        });
+        test("posted observation coalesces",()->{
+            Fixture f=new Fixture(); f.lose(); f.request(); f.request();
+            check(f.target.handler.queue.size()==1,"one pending observation"); f.target.handler.flush(); check(f.target.writes==1,"one coalesced repair");
+        });
+        test("device guard denies",()->noRepairDuring(f->f.context.allowed=false,"device guard blocks write"));
+        test("local keyguard rechecked after admission",()->{
+            Fixture f=new Fixture(); f.lose(); f.context.beforeReturn=()->f.display.mWmService.mPolicy.locked=true; f.run();
+            f.noWrites("local lock state overrides earlier service admission");
+        });
+        test("sleep rechecked after admission",()->noRepairDuring(f->f.display.mSleeping=true,"sleeping display blocks write"));
+        test("stale target callback",()->noRepairDuring(f->sZoomTarget=new ZoomTarget(new Display()),"replaced target blocks old callback"));
+        test("stale display callback",()->noRepairDuring(f->sDisplayContent=new Display(),"replaced display blocks old callback"));
+        test("stale ticket callback",()->noRepairDuring(f->f.target.recovery.invalidate(),"invalidated ticket blocks callback"));
+        test("command generation changed",()->{
+            Fixture f=new Fixture(); f.lose(); f.request();
+            long next=System.currentTimeMillis();
+            check(sZoomChannels.offer("0.6 500 200",next,next),"replacement accepted"); f.target.handler.flush(); f.noWrites("replaced command not revived");
+        });
+        test("expired lease callback",()->{
+            Fixture f=new Fixture(); f.lose(); f.request();
+            ZoomChannelState expired=new ZoomChannelState(sZoomWatcherStarted); long old=System.currentTimeMillis()-16_000L;
+            check(expired.offer("0.75 693 360",old,old),"previous lease reconstructed"); sZoomChannels=expired;
+            f.target.handler.flush(); f.noWrites("expired lease not revived");
+        });
+        test("explicit exit lease clears ownership",()->{
+            Fixture f=new Fixture(); long now=System.currentTimeMillis();
+            check(sZoomChannels.offer("1 0 0",now,now),"exit lease accepted");
+            String exitKey=sZoomChannels.current(now).animationKey;
+            requestWorkspaceZoomCheck(f.target,exitKey); f.target.handler.flush(); f.noWrites("exit never restores active zoom");
+            check(!f.target.recovery.boundTo(f.target,f.host,f.key),"exit clears old binding");
+        });
+        test("active flag already cleared",()->noRepairDuring(f->f.target.appliedActive=false,"not successfully applied blocks repair"));
+        test("workspace already exited",()->noRepairDuring(f->sZoomed=false,"not zoomed blocks repair"));
+        test("animation owns state",()->noRepairDuring(f->sZoomAnimator=new Object(),"animator blocks repair"));
+        test("animation frame owns state",()->noRepairDuring(f->sZoomFrameApply=true,"animation frame blocks repair"));
+        test("live commit owns state",()->noRepairDuring(f->sLiveZoomCommit=new Object(),"live commit blocks repair"));
+        test("home transition owns state",()->noRepairDuring(f->HomeTransitionMagnification.display=f.display,"home blocks repair"));
+        test("native freeform start owns state",()->noRepairDuring(f->sNativeFreeformStart.begin(f.display,new Object()),"native start blocks repair"));
+        test("live swap surfaces own state",()->noRepairDuring(f->sLiveSwapZoomSurfaces.display=f.display,"swap blocks repair"));
+        test("host gone",()->noRepairDuring(f->f.windows().clear(),"missing visible host blocks repair"));
+        test("host hidden",()->noRepairDuring(f->f.host.visible=false,"hidden host blocks repair"));
+        test("host identity replaced",()->noRepairDuring(f->{f.windows().clear();f.windows().put(new Object(),new Window(f.display));},"new host cannot borrow old ownership"));
+        test("host wrong package",()->noRepairDuring(f->f.host.mAttrs.packageName="other.app","wrong package blocks repair"));
+        test("host wrong title",()->noRepairDuring(f->f.host.mAttrs.title="OtherHost","wrong title blocks repair"));
+        test("host wrong type",()->noRepairDuring(f->f.host.mAttrs.type=1,"wrong type blocks repair"));
+        test("host wrong display",()->noRepairDuring(f->f.host.display=new Display(),"wrong display blocks repair"));
+        test("external nonidentity preserved",()->{
+            Fixture f=new Fixture(); f.display.mMagnificationSpec=new Spec(.8f,20,10); f.run(); f.noWrites("foreign transform not overwritten");
+            f.tick(); f.lose(); f.run(); f.noWrites("foreign state suspends ownership before later identity");
+        });
+        test("accessibility magnification preserved",()->{
+            Fixture f=new Fixture(); f.display.mMagnificationSpec=new Spec(1.2f,0,0); f.run(); f.noWrites("real magnifier not overwritten");
+        });
+        test("unowned identity not claimed",()->{
+            Fixture f=new Fixture(); f.target.recovery.clearOwned(); f.lose(); f.run(); f.noWrites("identity observation cannot invent prior ownership");
+        });
+        test("service exception releases ticket",()->{
+            Fixture f=new Fixture(); f.lose(); f.context.fail=true; f.run(); f.noWrites("service failure closed");
+            check(f.target.recoveryErrorLogged,"service failure recorded"); check(f.freshTicket()!=0,"service exception releases ticket");
+        });
+        test("reflection exception releases ticket",()->{
+            Fixture f=new Fixture(); f.display.mMagnificationSpec=new Object(); f.run(); f.noWrites("missing spec fields fail closed");
+            check(f.target.recoveryErrorLogged,"reflection failure recorded"); check(f.freshTicket()!=0,"reflection exception releases ticket");
+        });
+        test("policy exception fails closed",()->noRepairDuring(f->f.display.mWmService.mPolicy.fail=true,"unreadable keyguard blocks repair"));
+        test("window exception fails closed",()->noRepairDuring(f->f.host.fail=true,"unreadable host blocks repair"));
+        test("malformed window map fails closed",()->noRepairDuring(f->f.display.mWmService.mWindowMap=new Object(),"unknown window container blocks repair"));
+        test("post rejection releases ticket without inline execution",()->{
+            Fixture f=new Fixture(); f.lose(); f.target.handler.reject=true; f.request(); f.noWrites("no inline fallback");
+            check(f.target.handler.queue.isEmpty(),"rejected post queued nothing"); check(f.target.recoveryErrorLogged,"post rejection recorded");
+            f.target.handler.reject=false; f.tick(); f.run(); check(f.target.writes==1,"later accepted check is not wedged");
+        });
+        test("post exception releases ticket",()->{
+            Fixture f=new Fixture(); f.lose(); f.target.handler.fail=true; f.request(); f.noWrites("post exception no inline fallback");
+            f.target.handler.fail=false; f.tick(); f.run(); check(f.target.writes==1,"ticket recovered after post exception");
+        });
+        test("write exception bounded and ticket released",()->{
+            Fixture f=new Fixture(); f.lose(); f.target.failWrite=true;
+            for(int i=0;i<5;i++){f.run();f.tick();}
+            check(f.target.attempts==3 && f.target.writes==0,"failed writes consume bounded three-attempt budget");
+            check(logs.stream().filter(x->x.startsWith("workspace zoom check stopped safely")).count()==1,"error logged once");
+            check(f.freshTicket()!=0,"write exception releases ticket");
+        });
+        test("success then heartbeat cannot refund hard cap",()->{
+            Fixture f=new Fixture();
+            for(int i=0;i<4;i++){f.lose();f.run();f.tick();}
+            check(f.target.writes==3,"three successes max per binding despite remember/claim calls");
+            check(f.target.handler.queue.isEmpty(),"no recovery self-loop");
+        });
+        test("WM helper requires its lock",()->{
+            Fixture f=new Fixture(); boolean threw=false;
+            try { WorkspaceZoomRecovery.tupleLocked(f.display,f.target.globalLock); } catch(IllegalStateException expected){threw=true;}
+            check(threw,"unlocked tuple read rejected");
+        });
+        test("lease tuple resolves animation destination",()->{
+            Fixture f=new Fixture(); long now=System.currentTimeMillis();
+            float[] tuple=workspaceLeaseTuple(new ZoomChannelState.Request("anim 0.6 500 200 300",now,7),now);
+            check(ZoomStateRecovery.same(.6f,500,200,tuple[0],tuple[1],tuple[2]),"animation uses destination not intermediate frame");
+        });
+        System.out.println("Production workspace recovery wiring: cases="+cases+" checks="+checks+" failures="+failures);
+        if(failures!=0) throw new AssertionError("production-method wiring failures="+failures);
+    }
+}
